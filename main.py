@@ -1,177 +1,126 @@
+"""Futoshiki solver: bitmask domains with most-constrained-cell search.
+
+Each puzzle is an N x N Latin square (N = 4..8) with K inequality
+constraints grid[r1][c1] < grid[r2][c2] and a unique solution.
+Row/column occupancy is tracked as bitmasks; the search always
+branches on the empty cell with the fewest legal values, where a
+value is legal when it is unused in its row and column and does
+not already break an inequality against a filled neighbour (or
+make one unsatisfiable against the neighbour's remaining range).
+"""
+
+import glob
 import os
 import sys
 
-# Peers (same row/column) and units, cached per grid size N.
-_CACHE = {}
 
-
-def _layout(n):
-    got = _CACHE.get(n)
-    if got is not None:
-        return got
-    peers = []
+def solve_one(n, grid, ineq):
+    less = [[[] for _ in range(n)] for _ in range(n)]   # cells above me
+    greater = [[[] for _ in range(n)] for _ in range(n)]  # cells below me
+    for r1, c1, r2, c2 in ineq:
+        greater[r1][c1].append((r2, c2))
+        less[r2][c2].append((r1, c1))
+    row_used = [0] * n
+    col_used = [0] * n
+    empties = []
     for r in range(n):
         for c in range(n):
-            peers.append(tuple(
-                [r * n + k for k in range(n) if k != c] +
-                [k * n + c for k in range(n) if k != r]))
-    units = ([tuple(r * n + c for c in range(n)) for r in range(n)] +
-             [tuple(r * n + c for r in range(n)) for c in range(n)])
-    got = (peers, units)
-    _CACHE[n] = got
-    return got
+            v = grid[r][c]
+            if v:
+                row_used[r] |= 1 << v
+                col_used[c] |= 1 << v
+            else:
+                empties.append((r, c))
+    full = (1 << (n + 1)) - 2  # bits 1..n
 
+    def candidates(r, c):
+        mask = full & ~row_used[r] & ~col_used[c]
+        lo, hi = 1, n
+        for r2, c2 in less[r][c]:
+            if grid[r2][c2]:
+                lo = max(lo, grid[r2][c2] + 1)
+            else:
+                lo = max(lo, 2)
+        for r2, c2 in greater[r][c]:
+            if grid[r2][c2]:
+                hi = min(hi, grid[r2][c2] - 1)
+            else:
+                hi = min(hi, n - 1)
+        if lo > hi:
+            return 0
+        return mask & (((1 << (hi + 1)) - 1) ^ ((1 << lo) - 1))
 
-def _propagate(dom, stack, peers, greater, lesser, full):
-    """Queue-driven arc consistency. dom[i] is a bitmask of values 1..N
-    (bit v-1). Returns False on a contradiction.
-
-    - a singleton value leaves its row and column;
-    - a < b trims a to below max(b) and b to above min(a), which is full
-      arc consistency for an inequality and carries bounds through
-      still-empty cells.
-    """
-    in_queue = bytearray(len(dom))
-    for i in stack:
-        in_queue[i] = 1
-    push = stack.append
-    pop = stack.pop
-    while stack:
-        i = pop()
-        in_queue[i] = 0
-        d = dom[i]
-        if not d:
-            return False
-        if d & (d - 1) == 0:  # singleton: remove from peers
-            nd = ~d
-            for p in peers[i]:
-                if dom[p] & d:
-                    dom[p] &= nd
-                    if not dom[p]:
-                        return False
-                    if not in_queue[p]:
-                        in_queue[p] = 1
-                        push(p)
-        # i < b  =>  b > min(i)
-        keep = full ^ ((d & -d) * 2 - 1)  # bits above the lowest set bit
-        for b in greater[i]:
-            if dom[b] & ~keep:
-                dom[b] &= keep
-                if not dom[b]:
-                    return False
-                if not in_queue[b]:
-                    in_queue[b] = 1
-                    push(b)
-        # a < i  =>  a < max(i)
-        keep = (1 << (d.bit_length() - 1)) - 1  # bits below highest set bit
-        for a in lesser[i]:
-            if dom[a] & ~keep:
-                dom[a] &= keep
-                if not dom[a]:
-                    return False
-                if not in_queue[a]:
-                    in_queue[a] = 1
-                    push(a)
-    return True
-
-
-def _hidden_singles(dom, units, n):
-    """Assign any value that fits in only one cell of a row/column.
-    Returns a stack of changed cells, or None if nothing changed.
-    A value fitting nowhere is left for propagation to expose via the
-    empty domain it forces only when assigned; here it returns [-1]."""
-    changed = []
-    for unit in units:
-        once = 0   # values seen in exactly one cell so far
-        twice = 0  # values seen in two or more cells
-        for i in unit:
-            d = dom[i]
-            twice |= once & d
-            once |= d
-        singles = once & ~twice
-        if not singles:
-            continue
-        for i in unit:
-            hit = dom[i] & singles
-            if hit and dom[i] != hit:
-                if hit & (hit - 1):
-                    return [-1]  # two forced values in one cell: impossible
-                dom[i] = hit
-                changed.append(i)
-    return changed or None
-
-
-def _solve(dom, stack, peers, units, greater, lesser, full, n):
-    while True:
-        if not _propagate(dom, stack, peers, greater, lesser, full):
-            return None
-        # Most-constrained cell (fewest values left, > 1).
-        best = -1
-        best_count = n + 1
-        for i, d in enumerate(dom):
-            c = d.bit_count()
-            if 1 < c < best_count:
-                best_count = c
-                best = i
-                if c == 2:
+    def search(left):
+        if not left:
+            return True
+        best_i, best_mask, best_count = -1, 0, n + 1
+        for i, (r, c) in enumerate(left):
+            mask = candidates(r, c)
+            count = mask.bit_count()
+            if count == 0:
+                return False
+            if count < best_count:
+                best_i, best_mask, best_count = i, mask, count
+                if count == 1:
                     break
-        if best < 0:
-            return dom  # every cell is a singleton
-        changed = _hidden_singles(dom, units, n)
-        if changed is not None:
-            if changed[0] < 0:
-                return None
-            stack = changed
-            continue
-        break
-    d = dom[best]
-    while d:
-        bit = d & -d
-        d ^= bit
-        child = dom[:]
-        child[best] = bit
-        got = _solve(child, [best], peers, units, greater, lesser, full, n)
-        if got is not None:
-            return got
-    return None
+        r, c = left[best_i]
+        rest = left[:best_i] + left[best_i + 1:]
+        mask = best_mask
+        while mask:
+            bit = mask & -mask
+            mask ^= bit
+            v = bit.bit_length() - 1
+            grid[r][c] = v
+            row_used[r] |= bit
+            col_used[c] |= bit
+            if search(rest):
+                return True
+            row_used[r] &= ~bit
+            col_used[c] &= ~bit
+            grid[r][c] = 0
+        return False
+
+    search(empties)
+    return grid
+
+
+def solve(data):
+    nums = list(map(int, data.split()))
+    if not nums:
+        return ""
+    pos = 0
+    t = nums[pos]
+    pos += 1
+    out_lines = []
+    for _ in range(t):
+        n, k = nums[pos], nums[pos + 1]
+        pos += 2
+        grid = []
+        for _ in range(n):
+            grid.append(nums[pos:pos + n])
+            pos += n
+        ineq = []
+        for _ in range(k):
+            ineq.append(tuple(nums[pos:pos + 4]))
+            pos += 4
+        solved = solve_one(n, grid, ineq)
+        out_lines.extend(" ".join(map(str, row)) for row in solved)
+    return "\n".join(out_lines) + "\n"
 
 
 def main():
-    name = os.listdir("/input")[0]
-    with open("/input/" + name, "rb") as f:
-        nums = list(map(int, f.read().split()))
-    it = iter(nums)
-    t = next(it, 0)
-    out = []
-    for _ in range(t):
-        n = next(it)
-        k = next(it)
-        full = (1 << n) - 1
-        dom = [full] * (n * n)
-        stack = []
-        for i in range(n * n):
-            v = next(it)
-            if v:
-                dom[i] = 1 << (v - 1)
-                stack.append(i)
-        greater = [[] for _ in range(n * n)]  # greater[a]: cells b with a < b
-        lesser = [[] for _ in range(n * n)]   # lesser[b]: cells a with a < b
-        for _ in range(k):
-            a = next(it) * n + next(it)
-            b = next(it) * n + next(it)
-            greater[a].append(b)
-            lesser[b].append(a)
-            stack.append(a)
-            stack.append(b)
-        peers, units = _layout(n)
-        sol = _solve(dom, stack, peers, units, greater, lesser, full, n)
-        for r in range(n):
-            out.append(" ".join(str(sol[r * n + c].bit_length())
-                                 for c in range(n)))
-    with open("/output/" + name[:-3] + ".out", "w") as f:
-        f.write("\n".join(out) + ("\n" if out else ""))
+    inputs = sorted(glob.glob("/input/*.in"))
+    if inputs:
+        src = inputs[0]
+        stem = os.path.splitext(os.path.basename(src))[0]
+        with open(src, encoding="utf-8") as fh:
+            answer = solve(fh.read())
+        os.makedirs("/output", exist_ok=True)
+        with open(f"/output/{stem}.out", "w", encoding="utf-8") as fh:
+            fh.write(answer)
+    else:
+        sys.stdout.write(solve(sys.stdin.read()))
 
 
 if __name__ == "__main__":
-    sys.setrecursionlimit(10000)
     main()
